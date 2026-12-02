@@ -414,13 +414,20 @@ def remote_transcribe(args, audio) -> dict:
         return json.load(r)
 
 
+def _microphone() -> int | str | None:
+    """Return the sounddevice input from VOICE_INPUT_MIC: an index, a name substring, or None for the default."""
+    mic = os.environ.get("VOICE_INPUT_MIC") or None
+    return int(mic) if mic and mic.isdigit() else mic
+
+
 class Recorder:
     def __init__(self):
         import sounddevice as sd
 
         self.q: queue.Queue = queue.Queue()
         self.level = 0.0
-        self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=self._cb)
+        self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                                     callback=self._cb, device=_microphone())
 
     def _cb(self, data, frames, t, status):
         self.q.put(data.copy())

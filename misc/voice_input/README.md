@@ -159,6 +159,7 @@ If even that fails, this stops every voice_input process: `pkill -f voice_input.
 | `VOICE_INPUT_MODEL` / `--model` | `large-v3-turbo` | `large-v3`, `medium`, `small`, …, or a local model folder |
 | `VOICE_INPUT_LANGUAGE` / `--language` | auto | force `zh` or `en` |
 | `VOICE_INPUT_BACKEND` / `serve --backend` | `auto` | `mlx` or `faster-whisper` |
+| `VOICE_INPUT_MIC` | system default input | microphone: index or part of its name, e.g. `LG UltraFine` (list: `uv run --with sounddevice python -m sounddevice`) |
 | `VOICE_INPUT_PORT` / `--port` | `8765` | server port (127.0.0.1) |
 | `VOICE_INPUT_IDLE_MINUTES` / `serve --idle-minutes` | `5` | exit after this long without a transcription; `0` keeps it loaded |
 | `VOICE_INPUT_VOCAB` | `~/.config/voice_input/vocab.txt` | one term per line (project names, jargon), added to the prompt to improve spelling |
