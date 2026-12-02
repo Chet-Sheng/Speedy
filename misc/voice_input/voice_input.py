@@ -82,6 +82,46 @@ MLX_REPOS = {
 }
 
 
+# Exact commits of the default models. Without a pin, every server start asks
+# Hugging Face for the latest version and silently pulls in any upstream change.
+PINNED = {
+    "mlx-community/whisper-large-v3-turbo": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+    "mobiuslabsgmbh/faster-whisper-large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+}
+FW_FILES = ["config.json", "preprocessor_config.json", "model.bin", "tokenizer.json", "vocabulary.*"]
+
+
+def model_repo(model: str, backend: str) -> str:
+    if backend == "mlx":
+        return MLX_REPOS.get(model, model)
+    from faster_whisper.utils import _MODELS
+
+    return _MODELS.get(model, model)
+
+
+def resolve_model(model: str, backend: str, out_dir: str | None = None) -> str:
+    """Return a local folder holding the model.
+
+    A local folder is used as is. Otherwise the Hugging Face cache is read with
+    no network access at all; only if the model is not cached yet is it
+    downloaded, once, at the pinned commit.
+    """
+    local = Path(model).expanduser()
+    if local.is_dir():
+        return str(local)
+    from huggingface_hub import snapshot_download
+
+    repo = model_repo(model, backend)
+    rev = PINNED.get(repo)
+    patterns = None if backend == "mlx" else FW_FILES
+    if out_dir is None:
+        try:
+            return snapshot_download(repo, revision=rev, allow_patterns=patterns, local_files_only=True)
+        except Exception:
+            log(f"[voice_input] {repo} not in cache, downloading it once ({rev or 'latest'}) ...")
+    return snapshot_download(repo, revision=rev, allow_patterns=patterns, local_dir=out_dir)
+
+
 def pick_backend(backend: str) -> str:
     if backend != "auto":
         return backend
@@ -103,9 +143,10 @@ class Transcriber:
         self.name = model
         self.lock = threading.Lock()
         t = time.time()
+        path = resolve_model(model, self.backend)
         if self.backend == "mlx":
-            self.repo = MLX_REPOS.get(model, model)
-            log(f"[voice_input] loading {self.repo!r} with MLX (GPU) ...")
+            self.repo = path  # a local folder, so mlx_whisper never goes online
+            log(f"[voice_input] loading {path} with MLX (GPU) ...")
         else:
             from faster_whisper import WhisperModel
 
@@ -120,8 +161,8 @@ class Transcriber:
                     pass
             if compute_type == "auto":
                 compute_type = "float16" if device == "cuda" else "int8"
-            log(f"[voice_input] loading {model!r} with faster-whisper on {device}/{compute_type} ...")
-            self.model = WhisperModel(model, device=device, compute_type=compute_type,
+            log(f"[voice_input] loading {path} with faster-whisper on {device}/{compute_type} ...")
+            self.model = WhisperModel(path, device=device, compute_type=compute_type,
                                       cpu_threads=max(1, (os.cpu_count() or 4) - 1))
         self._run(np.zeros(SAMPLE_RATE, dtype=np.float32), "en")  # load + warm up
         log(f"[voice_input] model ready in {time.time() - t:.1f}s")
@@ -189,6 +230,7 @@ def serve(args):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     tr = Transcriber(args.model, args.backend, args.device, args.compute_type)
+    last_used = [time.time()]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):  # keep stderr quiet
@@ -221,22 +263,46 @@ def serve(args):
             n = int(self.headers.get("Content-Length", "0"))
             audio = np.frombuffer(self.rfile.read(n), dtype="<f4").astype(np.float32)
             lang = (parse_qs(u.query).get("language") or [None])[0]
+            last_used[0] = time.time()
             try:
                 res = tr.transcribe(audio, lang)
             except Exception as e:  # report, keep serving
                 return self._json(500, {"error": repr(e)})
+            finally:
+                last_used[0] = time.time()
             log(f"[voice_input] {res['audio_seconds']}s audio -> {res['seconds']}s [{res['language']}] {res['text'][:80]}")
             self._json(200, res)
 
+    def idle_watch(limit: float):
+        # Exit when unused, so the model (about 2.3 GB) does not sit in memory
+        # for days. The next use loads it again from disk in a few seconds.
+        while True:
+            time.sleep(min(30.0, limit))
+            if not tr.lock.locked() and time.time() - last_used[0] > limit:
+                log(f"[voice_input] idle for {limit / 60:g} min, exiting to free memory")
+                httpd.shutdown()
+                return
+
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    log(f"[voice_input] listening on http://127.0.0.1:{args.port}")
+    log(f"[voice_input] listening on http://127.0.0.1:{args.port}"
+        + (f", exits after {args.idle_minutes:g} min idle" if args.idle_minutes > 0 else ""))
+    if args.idle_minutes > 0:
+        threading.Thread(target=idle_watch, args=(args.idle_minutes * 60,), daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
+    httpd.server_close()
+    sys.stderr.flush()
+    os._exit(0)  # do not wait on threads left behind by the ML runtime
 
 
 # --------------------------------------------------------------------------- client
+
+# Talk to 127.0.0.1 directly. Company machines often set HTTP(S)_PROXY, and
+# urllib would otherwise send even local requests through the proxy.
+_local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def url(port: int, path: str) -> str:
     return f"http://127.0.0.1:{port}{path}"
@@ -244,39 +310,92 @@ def url(port: int, path: str) -> str:
 
 def health(port: int) -> dict | None:
     try:
-        with urllib.request.urlopen(url(port, "/health"), timeout=0.5) as r:
+        with _local.open(url(port, "/health"), timeout=0.5) as r:
             return json.load(r)
     except Exception:
         return None
 
 
+class ServerError(RuntimeError):
+    pass
+
+
+_spawned: dict[int, subprocess.Popen] = {}  # servers started by this process
+
+
+def _server_alive(pid: int) -> bool:
+    proc = _spawned.get(pid)
+    if proc is not None:
+        return proc.poll() is None
+    try:
+        cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    return "voice_input" in cmd and "serve" in cmd
+
+
+def _log_tail(path: Path, start: int, n: int = 6) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            lines = [l for l in f.read().decode(errors="replace").splitlines() if l.strip()]
+    except OSError:
+        return ""
+    return "\n".join(lines[-n:])
+
+
 def ensure_server(args, wait: bool = True) -> bool:
-    """Start the server in the background if it is not running."""
+    """Start the server in the background if it is not running.
+
+    With wait=True, return once it answers, or raise ServerError as soon as the
+    server process exits (bad model path, port in use, out of memory, ...).
+    """
     if health(args.port):
         return True
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lock = STATE_DIR / "starting"
-    if not lock.exists() or time.time() - lock.stat().st_mtime > 300:
-        lock.touch()
-        logf = open(STATE_DIR / "server.log", "ab")
+    pid_file = STATE_DIR / "server.pid"
+    log_path = STATE_DIR / "server.log"
+    log_start = log_path.stat().st_size if log_path.exists() else 0
+    try:
+        pid = int(pid_file.read_text())
+    except (OSError, ValueError):
+        pid = 0
+    if not (pid and _server_alive(pid)):
+        logf = open(log_path, "ab")
         cmd = [sys.executable, str(SCRIPT), "--port", str(args.port), "--model", args.model, "serve"]
-        subprocess.Popen(cmd, stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True)
+        proc = subprocess.Popen(cmd, stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True)
+        logf.close()
+        pid = proc.pid
+        _spawned[pid] = proc
+        pid_file.write_text(str(pid))
     if not wait:
         return False
-    deadline = time.time() + 600  # first run may download the model
+    deadline = time.time() + 1800  # a first run may be downloading the model
     while time.time() < deadline:
         if health(args.port):
-            lock.unlink(missing_ok=True)
             return True
+        if not _server_alive(pid):
+            if health(args.port):  # it was a duplicate that lost the race for the port
+                return True
+            tail = _log_tail(log_path, log_start)
+            raise ServerError(f"speech server exited during startup. Log: {log_path}" + (f"\n{tail}" if tail else ""))
         time.sleep(0.3)
-    return False
+    raise ServerError(f"speech server did not become ready in 30 min. Log: {log_path}")
+
+
+def _preload(args):
+    """Start loading the model while the user is still speaking."""
+    try:
+        ensure_server(args, wait=False)
+    except Exception:
+        pass
 
 
 def remote_transcribe(args, audio) -> dict:
     q = f"?language={args.language}" if args.language else ""
     req = urllib.request.Request(url(args.port, "/transcribe" + q), data=audio.astype("<f4").tobytes(),
                                  headers={"Content-Type": "application/octet-stream"})
-    with urllib.request.urlopen(req, timeout=300) as r:
+    with _local.open(req, timeout=300) as r:
         return json.load(r)
 
 
@@ -374,19 +493,33 @@ def cmd_edit(args):
     if not is_claude or not os.isatty(sys.stdin.fileno()) or os.environ.get("VOICE_INPUT_DISABLE"):
         run_fallback_editor(path)
     if not health(args.port):
-        tty_print("\r\n  starting local speech model (first time can take a while)…\r\n")
-        threading.Thread(target=ensure_server, args=(args,), daemon=True).start()
+        tty_print("\r\n  loading local speech model…\r\n")
+        _preload(args)
     action, audio = record_interactive(args)
     if action == "editor":
         run_fallback_editor(path)
     if action == "cancel":
         return
     tty_print("  transcribing…")
-    if not ensure_server(args):
-        tty_print("\r\n  server did not start, see ~/.cache/voice_input/server.log\r\n")
-        time.sleep(2)
+    try:
+        ensure_server(args)
+        res = remote_transcribe(args, audio)
+    except Exception as e:
+        tty_print("\r\n  " + str(e).replace("\n", "\r\n  ") + "\r\n  (press any key)")
+        try:
+            with open("/dev/tty", "rb", buffering=0) as t:
+                import termios
+                import tty as ttymod
+
+                old = termios.tcgetattr(t)
+                ttymod.setcbreak(t)
+                try:
+                    os.read(t.fileno(), 8)
+                finally:
+                    termios.tcsetattr(t, termios.TCSADRAIN, old)
+        except OSError:
+            time.sleep(3)
         return
-    res = remote_transcribe(args, audio)
     text = res.get("text", "").strip()
     if not text:
         return
@@ -407,7 +540,7 @@ def copy_clipboard(text: str):
 
 def cmd_once(args):
     if not health(args.port):
-        threading.Thread(target=ensure_server, args=(args,), daemon=True).start()
+        _preload(args)
     action, audio = record_interactive(args)
     if action != "stop":
         return
@@ -437,7 +570,13 @@ def cmd_hotkey(args):
     def finish(rec):
         with busy:
             audio = rec.stop()
-            res = remote_transcribe(args, audio)
+            try:
+                ensure_server(args)  # it may have exited while idle
+                res = remote_transcribe(args, audio)
+            except Exception as e:
+                log(f"[voice_input] {e}")
+                notify("transcription failed, see the terminal")
+                return
             text = res.get("text", "").strip()
             log(f"[{res.get('language')}] {text}")
             if not text:
@@ -450,6 +589,7 @@ def cmd_hotkey(args):
 
     def toggle():
         if state["rec"] is None:
+            _preload(args)
             state["rec"] = Recorder()
             state["rec"].start()
             log("● recording")
@@ -478,15 +618,7 @@ def cmd_file(args):
 
 def cmd_download(args):
     """Fetch the model for the chosen backend into --out, for machines that cannot reach Hugging Face."""
-    if pick_backend(args.backend) == "mlx":
-        from huggingface_hub import snapshot_download
-
-        out = snapshot_download(MLX_REPOS.get(args.model, args.model), local_dir=args.out)
-    else:
-        from faster_whisper.utils import download_model
-
-        out = download_model(args.model, output_dir=args.out)
-    print(out)
+    print(resolve_model(args.model, pick_backend(args.backend), out_dir=args.out))
 
 
 def cmd_status(args):
@@ -496,7 +628,7 @@ def cmd_status(args):
 
 def cmd_stop(args):
     try:
-        urllib.request.urlopen(urllib.request.Request(url(args.port, "/shutdown"), data=b""), timeout=2)
+        _local.open(urllib.request.Request(url(args.port, "/shutdown"), data=b""), timeout=2)
         print("stopped")
     except Exception:
         print("not running")
@@ -515,6 +647,8 @@ def main():
     s = sub.add_parser("serve")
     s.add_argument("--backend", default=os.environ.get("VOICE_INPUT_BACKEND", "auto"),
                    choices=["auto", "mlx", "faster-whisper"])
+    s.add_argument("--idle-minutes", type=float, default=float(os.environ.get("VOICE_INPUT_IDLE_MINUTES", "15")),
+                   help="exit after this many minutes without a request (0 = never)")
     s.add_argument("--device", default="auto")
     s.add_argument("--compute-type", default="auto")
     s.set_defaults(fn=serve)

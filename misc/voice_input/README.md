@@ -5,9 +5,10 @@ Press **Ctrl+G** in the Claude Code prompt box and speak. Press **Enter** and th
 text appears in the prompt box. Review it, then send it.
 
 Transcription runs on this machine. Audio never goes to Claude, OpenAI, or any
-other service. The only network access is downloading the model once from
-Hugging Face. On a machine that can't reach Hugging Face, see "Offline machines"
-below.
+other service. The only network access is downloading the model the first
+time it is needed, from Hugging Face. After that it loads from disk with no
+network access. On a machine that can't reach Hugging Face, see "Offline
+machines" below.
 
 ## How it works
 
@@ -17,15 +18,14 @@ Claude Code ──Ctrl+G──▶ $VISUAL = voice-editor claude-prompt-XXXX.md
                               ▼
                      POST 127.0.0.1:8765/transcribe   (raw 16 kHz float32)
                               │
-                     voice_input.py serve   (Whisper large-v3-turbo stays loaded)
+                     voice_input.py serve   (Whisper large-v3-turbo, loaded until 15 min idle)
                               │ text
                               ▼
             appended to claude-prompt-XXXX.md ──▶ editor exits ──▶ text is in the prompt box
 ```
 
-- **Server** (`serve`): keeps the model loaded and listens on `127.0.0.1` only.
-  The first client that needs it starts it in the background, and it keeps
-  running after that. Logs go to `~/.cache/voice_input/server.log`.
+- **Server** (`serve`): holds the model in memory and listens on `127.0.0.1`
+  only. Logs go to `~/.cache/voice_input/server.log`.
 - **Backend**: on Apple Silicon, `mlx-whisper` on the GPU. Elsewhere,
   `faster-whisper` on the CPU (int8), or on CUDA if there is one.
 - **Mixed Chinese and English**: the language is detected automatically. A
@@ -33,9 +33,44 @@ Claude Code ──Ctrl+G──▶ $VISUAL = voice-editor claude-prompt-XXXX.md
   Chinese output is converted to Simplified with OpenCC. Common Whisper
   "silence hallucinations" such as "谢谢观看" are dropped.
 
+### When things run, and what they cost
+
+Nothing runs at login, at boot, or when a terminal opens. Setting `VISUAL` only
+sets an environment variable. The server starts only when you use voice input:
+Ctrl+G in Claude Code, `once`, `hotkey` or `file`.
+
+| event | what happens |
+|---|---|
+| very first use | `uv` builds the Python environment (about 900 MB), the model is downloaded (about 1.5 GB), then loaded |
+| first use after a reboot or idle exit | the model loads from disk (a few seconds); it starts while you are still speaking |
+| server running and idle | 0% CPU, **about 2.3 GB of memory** (measured on an M4 with MLX) |
+| 15 min with no transcription | the server exits and gives the memory back (`VOICE_INPUT_IDLE_MINUTES`, 0 = never) |
+| server fails to start | the error and the last lines of the log are shown at once; the prompt is unchanged |
+
+Where things are kept (normal caches with no expiry, kept across reboots;
+`uv cache clean` or deleting the folder removes them):
+
+| what | where |
+|---|---|
+| model | `~/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo` (Apple Silicon) or `models--mobiuslabsgmbh--faster-whisper-large-v3-turbo` (other machines); `HF_HOME` moves it |
+| Python environment | `~/.cache/uv/environments-v2/voice-input-*` |
+| server log, pid | `~/.cache/voice_input/` |
+
+**Model and safety.** The default model is OpenAI's Whisper large-v3-turbo (MIT
+license), in a community conversion: `mlx-community` for MLX, `mobiuslabsgmbh`
+for faster-whisper. Both are plain weight files (safetensors / CTranslate2),
+not pickles, so loading them runs no code. The default model is pinned to an
+exact commit (`PINNED` in `voice_input.py`), so an upstream change is never
+pulled in silently. Other model names are downloaded at their latest commit
+the first time, then always loaded from the cache.
+
+The client ignores `HTTP(S)_PROXY` for its requests to `127.0.0.1`.
+
+### Speed
+
 Measured on an Apple M4 with `large-v3-turbo` (MLX): about 1.6 s for a 4–5 s
 clip. faster-whisper on the CPU took about 7.5 s for the same clip. The first
-start downloads about 1.6 GB and takes about 1.5 min.
+start downloads about 1.5 GB and takes about 1.5 min.
 
 ## Setup (macOS)
 
@@ -96,6 +131,7 @@ To rebind Ctrl+G, edit `chat:externalEditor` in `~/.claude/keybindings.json`.
 | `VOICE_INPUT_LANGUAGE` / `--language` | auto | force `zh` or `en` |
 | `VOICE_INPUT_BACKEND` / `serve --backend` | `auto` | `mlx` or `faster-whisper` |
 | `VOICE_INPUT_PORT` / `--port` | `8765` | server port (127.0.0.1) |
+| `VOICE_INPUT_IDLE_MINUTES` / `serve --idle-minutes` | `15` | exit after this long without a transcription; `0` keeps it loaded |
 | `VOICE_INPUT_VOCAB` | `~/.config/voice_input/vocab.txt` | one term per line (project names, jargon), added to the prompt to improve spelling |
 | `VOICE_INPUT_FALLBACK_EDITOR` | `vi` | editor for the `e` key and for non-Claude files |
 | `VOICE_INPUT_DISABLE` | unset | set it to skip voice and always open the fallback editor |
