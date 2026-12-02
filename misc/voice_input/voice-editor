@@ -1,3 +1,3 @@
 #!/bin/sh
 # Use as $VISUAL for Claude Code: Ctrl+G in the prompt box -> speak -> Enter.
-exec uv run --quiet --script "$(dirname "$(readlink -f "$0")")/voice_input.py" edit "$@"
+exec uv run --quiet --python ">=3.9" --script "$(dirname "$(readlink -f "$0")")/voice_input.py" edit "$@"

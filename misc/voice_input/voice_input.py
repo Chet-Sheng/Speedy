@@ -1,6 +1,6 @@
-#!/usr/bin/env -S uv run --quiet --script
+#!/usr/bin/env -S uv run --quiet --python >=3.9 --script
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.9"
 # dependencies = [
 #   "faster-whisper>=1.1.0",
 #   "mlx-whisper>=0.4.2; sys_platform == 'darwin' and platform_machine == 'arm64'",
@@ -122,13 +122,30 @@ def resolve_model(model: str, backend: str, out_dir: str | None = None) -> str:
     return snapshot_download(repo, revision=rev, allow_patterns=patterns, local_dir=out_dir)
 
 
+def import_mlx_whisper():
+    """Import mlx_whisper without its word-timestamp module.
+
+    mlx_whisper.timing pulls in numba and scipy, which take up to 6 s to import
+    when they are not in the OS file cache (after a reboot or an idle exit).
+    Word timestamps are never used here, so a stub stands in for it.
+    """
+    import types
+
+    if "mlx_whisper" not in sys.modules and "mlx_whisper.timing" not in sys.modules:
+        stub = types.ModuleType("mlx_whisper.timing")
+        stub.add_word_timestamps = None
+        sys.modules["mlx_whisper.timing"] = stub
+    import mlx_whisper
+
+    return mlx_whisper
+
+
 def pick_backend(backend: str) -> str:
     if backend != "auto":
         return backend
     if sys.platform == "darwin" and os.uname().machine == "arm64":
         try:
-            import mlx_whisper  # noqa: F401
-
+            import_mlx_whisper()
             return "mlx"
         except ImportError:
             pass
@@ -176,9 +193,7 @@ class Transcriber:
     def _run(self, audio, language):
         """Returns (list of segment texts, detected language)."""
         if self.backend == "mlx":
-            import mlx_whisper
-
-            r = mlx_whisper.transcribe(audio, path_or_hf_repo=self.repo, language=language,
+            r = import_mlx_whisper().transcribe(audio, path_or_hf_repo=self.repo, language=language,
                                        initial_prompt=self.prompt(), condition_on_previous_text=False,
                                        verbose=None)
             return [s["text"].strip() for s in r.get("segments", [])], r.get("language")
@@ -331,7 +346,7 @@ def _server_alive(pid: int) -> bool:
         cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
     except OSError:
         return False
-    return "voice_input" in cmd and "serve" in cmd
+    return _is_voice_cmd(cmd.strip(), "serve")
 
 
 def _log_tail(path: Path, start: int, n: int = 6) -> str:
@@ -623,15 +638,84 @@ def cmd_download(args):
 
 def cmd_status(args):
     h = health(args.port)
-    print(json.dumps(h, ensure_ascii=False) if h else "not running")
+    if not h:
+        stuck = _voice_pids("serve")
+        print(f"not answering; server processes: {sorted(stuck)} (run `stop`)" if stuck else "not running")
+        return
+    rss = subprocess.run(["ps", "-o", "rss=", "-p", str(h["pid"])], capture_output=True, text=True).stdout.strip()
+    mem = f", resident memory {int(rss) / 1024 / 1024:.1f} GB" if rss.isdigit() else ""
+    print(f"running: pid {h['pid']}, model {h['model']} ({h['backend']}){mem}")
+
+
+def _is_voice_cmd(command: str, what: str) -> bool:
+    """True for `<python> .../voice_input.py [options] <what>`; not for shells or editors
+    that merely mention it."""
+    tok = command.split()
+    return (len(tok) >= 3 and "python" in os.path.basename(tok[0]).lower()
+            and tok[1].endswith("voice_input.py") and what in tok[2:])
+
+
+def _voice_pids(what: str) -> set[int]:
+    """PIDs of voice_input processes running `what` (serve / hotkey), found by command line."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    except OSError:
+        return set()
+    pids = set()
+    for line in out.splitlines():
+        pid, _, cmd = line.strip().partition(" ")
+        if pid.isdigit() and _is_voice_cmd(cmd, what):
+            pids.add(int(pid))
+    return pids - {os.getpid()}
 
 
 def cmd_stop(args):
+    """Stop the server (and with --all, hotkey listeners). No PID needed.
+
+    Asks the server to exit; if it is stuck, sends SIGTERM, then SIGKILL.
+    """
+    import signal
+
+    targets = _voice_pids("serve") | (_voice_pids("hotkey") if args.all else set())
+    try:
+        targets.add(int((STATE_DIR / "server.pid").read_text()))
+    except (OSError, ValueError):
+        pass
+    targets = {p for p in targets if _server_alive(p) or p in _voice_pids("hotkey")}
     try:
         _local.open(urllib.request.Request(url(args.port, "/shutdown"), data=b""), timeout=2)
-        print("stopped")
     except Exception:
+        pass
+    if not targets:
         print("not running")
+        return
+    for sig, wait in ((None, 3.0), (signal.SIGTERM, 3.0), (signal.SIGKILL, 1.0)):
+        if sig is not None:
+            for p in targets:
+                try:
+                    os.kill(p, sig)
+                except ProcessLookupError:
+                    pass
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            targets = {p for p in targets if _pid_exists(p)}
+            if not targets:
+                print("stopped")
+                return
+            time.sleep(0.1)
+    print(f"could not stop: {sorted(targets)}")
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # a zombie still "exists" to kill(0); ps reports it as Z
+    st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(st) and not st.startswith("Z")
 
 
 def main():
@@ -647,7 +731,7 @@ def main():
     s = sub.add_parser("serve")
     s.add_argument("--backend", default=os.environ.get("VOICE_INPUT_BACKEND", "auto"),
                    choices=["auto", "mlx", "faster-whisper"])
-    s.add_argument("--idle-minutes", type=float, default=float(os.environ.get("VOICE_INPUT_IDLE_MINUTES", "15")),
+    s.add_argument("--idle-minutes", type=float, default=float(os.environ.get("VOICE_INPUT_IDLE_MINUTES", "5")),
                    help="exit after this many minutes without a request (0 = never)")
     s.add_argument("--device", default="auto")
     s.add_argument("--compute-type", default="auto")
@@ -674,7 +758,9 @@ def main():
     s.set_defaults(fn=cmd_download)
 
     sub.add_parser("status").set_defaults(fn=cmd_status)
-    sub.add_parser("stop").set_defaults(fn=cmd_stop)
+    s = sub.add_parser("stop", help="stop the background server, even if it is stuck")
+    s.add_argument("--all", action="store_true", help="also stop running `hotkey` listeners")
+    s.set_defaults(fn=cmd_stop)
 
     args = ap.parse_args()
     args.fn(args)

@@ -18,7 +18,7 @@ Claude Code ──Ctrl+G──▶ $VISUAL = voice-editor claude-prompt-XXXX.md
                               ▼
                      POST 127.0.0.1:8765/transcribe   (raw 16 kHz float32)
                               │
-                     voice_input.py serve   (Whisper large-v3-turbo, loaded until 15 min idle)
+                     voice_input.py serve   (Whisper large-v3-turbo, loaded until 5 min idle)
                               │ text
                               ▼
             appended to claude-prompt-XXXX.md ──▶ editor exits ──▶ text is in the prompt box
@@ -42,9 +42,9 @@ Ctrl+G in Claude Code, `once`, `hotkey` or `file`.
 | event | what happens |
 |---|---|
 | very first use | `uv` builds the Python environment (about 900 MB), the model is downloaded (about 1.5 GB), then loaded |
-| first use after a reboot or idle exit | the model loads from disk (a few seconds); it starts while you are still speaking |
+| first use after a reboot or idle exit | the server starts and loads the model from disk: about 2.8 s on an M4. It starts as soon as recording starts, so usually it is ready before you finish speaking |
 | server running and idle | 0% CPU, **about 2.3 GB of memory** (measured on an M4 with MLX) |
-| 15 min with no transcription | the server exits and gives the memory back (`VOICE_INPUT_IDLE_MINUTES`, 0 = never) |
+| 5 min with no transcription | the server exits and gives the memory back (`VOICE_INPUT_IDLE_MINUTES`, 0 = never) |
 | server fails to start | the error and the last lines of the log are shown at once; the prompt is unchanged |
 
 Where things are kept (normal caches with no expiry, kept across reboots;
@@ -65,6 +65,14 @@ pulled in silently. Other model names are downloaded at their latest commit
 the first time, then always loaded from the cache.
 
 The client ignores `HTTP(S)_PROXY` for its requests to `127.0.0.1`.
+
+`mlx-whisper` depends on numba and scipy, for word timestamps. They are
+installed with it but never imported: word timestamps aren't used, and skipping
+them cuts the server start from 8–10 s to under 3 s.
+
+The launchers ask `uv` for any Python ≥ 3.9 explicitly. Without that, a
+`.python-version` file in the directory you run Claude Code from could make
+`uv` rebuild the environment on every run.
 
 ### Speed
 
@@ -121,7 +129,28 @@ To rebind Ctrl+G, edit `chat:externalEditor` in `~/.claude/keybindings.json`.
   needs neither.
 - `once`: record, print, and copy to the clipboard.
 - `file PATH`: transcribe an audio file (for testing).
-- `status` / `stop`: check or stop the background server.
+- `status` / `stop`: check or stop the background server (see below).
+
+## Stopping it by hand
+
+You don't need a PID. From anywhere:
+
+```sh
+~/repo/Speedy/misc/voice_input/voice_input.py status       # running? which PID, how much memory
+~/repo/Speedy/misc/voice_input/voice_input.py stop         # stop the background server
+~/repo/Speedy/misc/voice_input/voice_input.py stop --all   # also stop any `hotkey` listener
+```
+
+`stop` asks the server to exit. If it is stuck, `stop` sends SIGTERM and then
+SIGKILL, so it works on a hung process too. It finds the processes by command
+line, so a lost PID file doesn't matter. Short aliases for `~/.zshrc`:
+
+```sh
+alias voice-status="$HOME/repo/Speedy/misc/voice_input/voice_input.py status"
+alias voice-stop="$HOME/repo/Speedy/misc/voice_input/voice_input.py stop --all"
+```
+
+If even that fails, this stops every voice_input process: `pkill -f voice_input.py`.
 
 ## Options
 
@@ -131,7 +160,7 @@ To rebind Ctrl+G, edit `chat:externalEditor` in `~/.claude/keybindings.json`.
 | `VOICE_INPUT_LANGUAGE` / `--language` | auto | force `zh` or `en` |
 | `VOICE_INPUT_BACKEND` / `serve --backend` | `auto` | `mlx` or `faster-whisper` |
 | `VOICE_INPUT_PORT` / `--port` | `8765` | server port (127.0.0.1) |
-| `VOICE_INPUT_IDLE_MINUTES` / `serve --idle-minutes` | `15` | exit after this long without a transcription; `0` keeps it loaded |
+| `VOICE_INPUT_IDLE_MINUTES` / `serve --idle-minutes` | `5` | exit after this long without a transcription; `0` keeps it loaded |
 | `VOICE_INPUT_VOCAB` | `~/.config/voice_input/vocab.txt` | one term per line (project names, jargon), added to the prompt to improve spelling |
 | `VOICE_INPUT_FALLBACK_EDITOR` | `vi` | editor for the `e` key and for non-Claude files |
 | `VOICE_INPUT_DISABLE` | unset | set it to skip voice and always open the fallback editor |
