@@ -2,10 +2,12 @@
 name = "openai"
 requires_base_url = true
 models = [
-    "o3",
-    "o4-mini",
-    "o3-mini",
-    "gpt-4.1",
+    "openai_gpt5",
+    "openai_gpt4o_mini",
+    "openai_gpt41",
+    "openai_gpt45",
+    "openai_o4_mini",
+    "openai_o3",
 ]
 
 [anthropic]

@@ -12,6 +12,7 @@ dependencies = [
     "sqlalchemy>=2.0.27",
     "pydantic>=2.6.1",
     "tomli>=2.0.1",
+    "ipython>=9.2.0",
 ]
 
 [build-system]
@@ -24,3 +25,8 @@ packages = ["app", "db", "models"]
 [tool.ruff]
 line-length = 88
 target-version = "py312" 
+
+[dependency-groups]
+dev = [
+    "ipython>=9.2.0",
+]

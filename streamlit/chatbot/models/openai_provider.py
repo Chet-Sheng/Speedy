@@ -25,3 +25,4 @@ class OpenAIProvider(ModelProvider):
     @property
     def provider_name(self) -> str:
         return PROVIDER_CONFIGS["openai"]["name"] 
+    
