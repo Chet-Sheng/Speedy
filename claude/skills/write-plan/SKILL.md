@@ -31,6 +31,9 @@ reviewer can check the plan against the spec, and later the diff against the pla
   the code, raise it (step 4). Don't plan around it silently.
 - **Code** appears only where a step would be ambiguous without it: a signature, a migration
   statement, a config key.
+- **Numbers stay in the documents.** `R#`, `D#`, `C#` and issue numbers link the plan to the spec.
+  They never go into code, comments, docstrings, error messages or test names. *Proof* maps each
+  `R#` to its test, and that map is the traceability.
 
 ## Steps
 
@@ -76,7 +79,8 @@ reviewer can check the plan against the spec, and later the diff against the pla
 8. **After approval, save the plan first.** Write it beside the spec, following the repo's layout:
    `plans/<same name>.md` next to `specs/`, or `plan.md` in the per-change folder. Set
    `Status: approved` and record the approver and date. Offer to commit it. Then implement in the
-   order of work, unless the user only wanted the document.
+   order of work, unless the user only wanted the document. The code says what it does in its own
+   terms, with no `R#` or `D#` (see *Altitude*).
 9. **Keep it in sync while implementing.** When the implementation departs from the plan, update
    `plan.md` in the same commit and log the change under *Deviations*: what changed and why. The PR
    review checks the diff against this file.

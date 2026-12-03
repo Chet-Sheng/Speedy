@@ -32,6 +32,8 @@ It is committed beside the intent, and the pair shows what was asked for and wha
 - **Does not belong:** the file-by-file change list, the order of work, test code or the test
   layout. Those go in `plan.md`. Code appears only as a contract (a signature, a schema, the shape
   of a query) where prose would be ambiguous.
+- **Numbers are for documents.** `R#`, `D#` and `C#` let the plan and the PR cite the spec. Code,
+  comments, docstrings and test names never carry them.
 - **Don't restate the intent.** Link to it. Restate a reason only where a rule would look arbitrary
   without it.
 
